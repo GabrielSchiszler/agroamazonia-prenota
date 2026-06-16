@@ -1213,6 +1213,27 @@ def convert_rastros_to_lotes(rastros):
     
     return lotes
 
+
+def _lote_payload_for_protheus(lote: dict | None) -> dict | None:
+    """Monta bloco lote do payload Protheus; inclui quantidade (qLote) quando veio do rastro."""
+    if not lote or not lote.get("numero"):
+        return None
+    out = {
+        "numero": lote["numero"],
+        "dataValidade": lote.get("dataValidade"),
+        "dataFabricacao": lote.get("dataFabricacao"),
+    }
+    q = lote.get("quantidade")
+    if q is not None and q != "":
+        try:
+            qf = float(q)
+            if qf > 0:
+                out["quantidade"] = qf
+        except (TypeError, ValueError):
+            pass
+    return out
+
+
 def process_produtos_with_lotes(produtos_filtrados, xml_data, request_body_data):
     """
     Processa produtos e faz split quando houver múltiplos lotes.
@@ -1304,25 +1325,23 @@ def process_produtos_with_lotes(produtos_filtrados, xml_data, request_body_data)
         # Se encontrou lotes, fazer split do produto
         print(f"[PROCESS_LOTES] {len(lotes)} lote(s) encontrado(s), fazendo split do produto")
         
-        # Se há apenas 1 lote e não tem quantidade específica, usar quantidade total
+        # Regra PTP: 1 lote → qCom; 2+ lotes → qLote por rastro
         if len(lotes) == 1:
             lote = lotes[0]
-            if not lote.get('quantidade') or lote['quantidade'] == 0:
-                lote['quantidade'] = quantidade_total
-                print(f"[PROCESS_LOTES] Lote único sem quantidade, usando quantidade total: {quantidade_total}")
-            
+            qtd_item = quantidade_total
+            if lote.get('quantidade') and float(lote['quantidade'] or 0) != quantidade_total:
+                print(
+                    f"[PROCESS_LOTES] Lote único: usando qCom={quantidade_total} "
+                    f"(qLote no XML={lote['quantidade']}, ignorado pela regra PTP)"
+                )
             produtos_processados.append({
                 'produto_xml': produto_xml,
                 'pedido_de_compra': pedido_de_compra,
                 'codigo_produto': codigo_produto_rb,
-                'quantidade': lote['quantidade'],
-                'lote': {
-                    'numero': lote['numero'],
-                    'dataValidade': lote.get('dataValidade'),
-                    'dataFabricacao': lote.get('dataFabricacao')
-                }
+                'quantidade': qtd_item,
+                'lote': _lote_payload_for_protheus(lote),
             })
-            print(f"[PROCESS_LOTES] Produto split em 1 item: qtd={lote['quantidade']}, lote={lote['numero']}")
+            print(f"[PROCESS_LOTES] Produto com 1 lote: qtd=qCom={qtd_item}, lote={lote['numero']}")
         
         # Se há múltiplos lotes, criar um item para cada lote
         else:
@@ -1341,11 +1360,7 @@ def process_produtos_with_lotes(produtos_filtrados, xml_data, request_body_data)
                         'pedido_de_compra': pedido_de_compra,
                         'codigo_produto': codigo_produto_rb,
                         'quantidade': qtd_lote,
-                        'lote': {
-                            'numero': lote['numero'],
-                            'dataValidade': lote.get('dataValidade'),
-                            'dataFabricacao': lote.get('dataFabricacao')
-                        }
+                        'lote': _lote_payload_for_protheus(lote),
                     })
                     quantidade_distribuida += qtd_lote
                     print(f"[PROCESS_LOTES] Item {i+1}/{len(lotes)}: qtd={qtd_lote}, lote={lote['numero']}")
@@ -2490,11 +2505,7 @@ def lambda_handler(event, context):
             
             # Adicionar lote se disponível
             if lote:
-                item["lote"] = {
-                    "numero": lote['numero'],
-                    "dataValidade": lote.get('dataValidade'),
-                    "dataFabricacao": lote.get('dataFabricacao')
-                }
+                item["lote"] = _lote_payload_for_protheus(lote)
                 print(f"[8.{idx}.13] Lote adicionado: {lote['numero']}")
 
             if uso_merge:
