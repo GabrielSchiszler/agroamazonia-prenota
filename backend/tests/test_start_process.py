@@ -5,6 +5,7 @@ Covers:
 - Old flow: DANFE + pedido compra → process_type = AGROQUIMICOS
 - Old flow: DANFE + pedido compra (isCommodities) → BARTER
 - usoEConsumo (requestBody, header ou string 'true') → USOCONSUMO
+- isSementes (requestBody ou header) → SEMENTES
 - Multi-anexo: files without pedido compra → DOCUMENTO_ENTRADA
 - Error: no files at all → ValueError
 - Error: process not found → ValueError
@@ -49,11 +50,12 @@ def _file_item(name, doc_type="DANFE"):
     }
 
 
-def _pedido_item(is_commodities=False, uso_e_consumo=False, header=None):
+def _pedido_item(is_commodities=False, uso_e_consumo=False, is_sementes=False, header=None):
     doc = {
         "requestBody": {
             "isCommodities": is_commodities,
             "usoEConsumo": uso_e_consumo,
+            "isSementes": is_sementes,
             "cnpjEmitente": "111",
         }
     }
@@ -140,6 +142,26 @@ class TestStartProcess:
                 "header": {"tenantId": "00,010101", "usoEConsumo": True},
                 "requestBody": {"isCommodities": False, "cnpjEmitente": "111"},
             }),
+        ]
+        assert service.start_process("p1")["process_type"] == "USOCONSUMO"
+
+    def test_pedido_sementes(self):
+        """requestBody.isSementes=true → SEMENTES (prioridade sobre isCommodities)."""
+        service, repo = _build_service()
+        repo.query_by_pk.return_value = [
+            _metadata_item(),
+            _file_item("nota.xml"),
+            _pedido_item(is_commodities=True, is_sementes=True),
+        ]
+        assert service.start_process("p1")["process_type"] == "SEMENTES"
+
+    def test_uso_e_consumo_prioridade_sobre_sementes(self):
+        """usoEConsumo tem prioridade sobre isSementes."""
+        service, repo = _build_service()
+        repo.query_by_pk.return_value = [
+            _metadata_item(),
+            _file_item("nota.xml"),
+            _pedido_item(uso_e_consumo=True, is_sementes=True),
         ]
         assert service.start_process("p1")["process_type"] == "USOCONSUMO"
 

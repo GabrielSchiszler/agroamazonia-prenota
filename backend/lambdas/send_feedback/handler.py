@@ -13,12 +13,14 @@ try:
     from utils.bedrock_error_summary import generate_error_summary_with_bedrock
     from utils.bedrock_success_summary import generate_success_feedback_summary_with_bedrock
     from utils.ritm_metadata import load_ritm_for_process
+    from utils.preview_response import is_preview_feedback_event, resolve_preview_feedback_event
 except ImportError:
     # Fallback: tentar importar do diretório pai
     sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
     from utils.bedrock_error_summary import generate_error_summary_with_bedrock
     from utils.bedrock_success_summary import generate_success_feedback_summary_with_bedrock
     from utils.ritm_metadata import load_ritm_for_process
+    from utils.preview_response import is_preview_feedback_event, resolve_preview_feedback_event
 
 dynamodb = boto3.resource('dynamodb')
 table = dynamodb.Table(os.environ['TABLE_NAME'])
@@ -89,9 +91,18 @@ def lambda_handler(event, context):
     print(f"Event recebido: {json.dumps(event)}")
     
     try:
-        process_id = event.get('process_id')
-        success = event.get('success', False)
-        details = event.get('details', {})
+        is_preview_flow = is_preview_feedback_event(event)
+        preview_built = None
+        if is_preview_flow:
+            preview_built = resolve_preview_feedback_event(event, table)
+            process_id = preview_built.get("process_id")
+            success = preview_built.get("success", False)
+            details = dict(preview_built.get("details") or {})
+            print(f"[FEEDBACK] Fluxo prévia (preview=true) status={details.get('status')}")
+        else:
+            process_id = event.get('process_id')
+            success = event.get('success', False)
+            details = event.get('details', {})
         
         if not process_id:
             print("ERROR: process_id não encontrado no event")
@@ -101,7 +112,7 @@ def lambda_handler(event, context):
             }
         
         # Se for falha, enriquecer detalhes com informações do DynamoDB e parsear Cause
-        if not success:
+        if not success and not is_preview_flow:
             # Tentar parsear Cause se for string JSON (pode estar em error_details.Cause ou diretamente em details)
             cause = None
             if 'error_details' in details and isinstance(details['error_details'], dict) and 'Cause' in details['error_details']:
@@ -391,9 +402,13 @@ def lambda_handler(event, context):
             payload_req = details.get('request_payload')
         elif 'payload_sent' in details:
             payload_req = details.get('payload_sent')
+        elif 'payload_req' in details:
+            payload_req = details.get('payload_req')
         
         if 'request_headers' in details:
             header_req = details.get('request_headers')
+        elif 'header_req' in details:
+            header_req = details.get('header_req')
         
         # Construir response_req com informações da resposta
         response_status_code = details.get('response_status_code')
@@ -450,12 +465,15 @@ def lambda_handler(event, context):
                         organized_details[key] = value
         
         _ritm = None
-        try:
-            _ritm = load_ritm_for_process(table, process_id)
-            if _ritm is not None:
-                print(f"[FEEDBACK] ritm do requestBody (raiz do payload, como response_summary)")
-        except Exception as _ritm_err:
-            print(f"[FEEDBACK] ritm opcional não incluído: {_ritm_err}")
+        if is_preview_flow and preview_built and preview_built.get("ritm") is not None:
+            _ritm = preview_built.get("ritm")
+        else:
+            try:
+                _ritm = load_ritm_for_process(table, process_id)
+                if _ritm is not None:
+                    print(f"[FEEDBACK] ritm do requestBody (raiz do payload, como response_summary)")
+            except Exception as _ritm_err:
+                print(f"[FEEDBACK] ritm opcional não incluído: {_ritm_err}")
         
         # Mesmo objeto para Bedrock: erro usa bedrock_error_summary; sucesso usa bedrock_success_summary
         feedback_data_for_bedrock = {
@@ -465,28 +483,37 @@ def lambda_handler(event, context):
         }
         if _ritm is not None:
             feedback_data_for_bedrock["ritm"] = _ritm
+        if is_preview_flow:
+            feedback_data_for_bedrock["preview"] = True
         response_summary = None
-        try:
-            if success:
-                response_summary = generate_success_feedback_summary_with_bedrock(
-                    feedback_data_for_bedrock
-                )
-            else:
-                response_summary = generate_error_summary_with_bedrock(feedback_data_for_bedrock)
-            if response_summary:
-                print(f"[FEEDBACK] response_summary gerado com sucesso ({len(response_summary)} caracteres)")
-            else:
-                print(f"[FEEDBACK] WARNING: Não foi possível gerar response_summary")
-        except Exception as e:
-            print(f"[FEEDBACK] WARNING: Erro ao gerar response_summary: {str(e)}")
-            import traceback
-            traceback.print_exc()
+        if is_preview_flow and preview_built and preview_built.get("response_summary"):
+            response_summary = preview_built.get("response_summary")
+            print(f"[FEEDBACK] response_summary da prévia ({len(response_summary)} caracteres)")
+        else:
+            try:
+                if success:
+                    response_summary = generate_success_feedback_summary_with_bedrock(
+                        feedback_data_for_bedrock
+                    )
+                else:
+                    response_summary = generate_error_summary_with_bedrock(feedback_data_for_bedrock)
+                if response_summary:
+                    print(f"[FEEDBACK] response_summary gerado com sucesso ({len(response_summary)} caracteres)")
+                else:
+                    print(f"[FEEDBACK] WARNING: Não foi possível gerar response_summary")
+            except Exception as e:
+                print(f"[FEEDBACK] WARNING: Erro ao gerar response_summary: {str(e)}")
+                import traceback
+                traceback.print_exc()
 
         payload = {
             "success": success,
             "details": organized_details,
             "response_summary": response_summary,
         }
+        if is_preview_flow:
+            payload["preview"] = True
+            payload["process_id"] = process_id
         if _ritm is not None:
             payload["ritm"] = _ritm
         

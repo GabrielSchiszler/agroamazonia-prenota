@@ -43,6 +43,39 @@ def _get_pedido_field(pedido_compra: dict, request_body: dict, field: str) -> An
     return pedido_compra.get(field)
 
 
+def _resolve_process_type(pedido_compra_item, process_id: str) -> str:
+    """Deriva PROCESS_TYPE a partir do pedido de compra (ou DOCUMENTO_ENTRADA)."""
+    if not pedido_compra_item:
+        logger.info(
+            f"Processo {process_id}: sem PEDIDO_COMPRA_METADATA — process_type=DOCUMENTO_ENTRADA"
+        )
+        return "DOCUMENTO_ENTRADA"
+    process_type = "AGROQUIMICOS"
+    try:
+        metadados_str = pedido_compra_item.get("METADADOS", "{}")
+        pedido_compra = (
+            json.loads(metadados_str)
+            if isinstance(metadados_str, str)
+            else metadados_str
+        )
+        request_body = pedido_compra.get("requestBody") or {}
+        if not isinstance(request_body, dict):
+            request_body = {}
+
+        uso_raw = _get_pedido_field(pedido_compra, request_body, "usoEConsumo")
+        if _truthy_pedido_flag(uso_raw):
+            return "USOCONSUMO"
+        sementes_raw = _get_pedido_field(pedido_compra, request_body, "isSementes")
+        if _truthy_pedido_flag(sementes_raw):
+            return "SEMENTES"
+        commodities_raw = _get_pedido_field(pedido_compra, request_body, "isCommodities")
+        if _truthy_pedido_flag(commodities_raw):
+            return "BARTER"
+    except Exception as e:
+        logger.warning(f"Erro ao derivar process_type: {e}. Usando AGROQUIMICOS")
+    return process_type
+
+
 _FAILURE_REASON_LABELS = {
     "LAMBDA_ERROR": "Erro em etapa da pipeline (Lambda)",
     "VALIDATION_FAILED": "Falha nas validações OCR/XML",
@@ -636,6 +669,54 @@ class ProcessService:
             logger.exception("Traceback completo:")
             raise
     
+    def _start_sfn_execution(
+        self, process_id: str, process_type: str, *, mode: str | None = None
+    ) -> Dict[str, Any]:
+        input_data: Dict[str, Any] = {
+            "process_id": process_id,
+            "process_type": process_type,
+            "files": [],
+        }
+        if mode:
+            input_data["mode"] = mode
+        return self.sfn_client.start_execution(
+            stateMachineArn=self.state_machine_arn,
+            input=json.dumps(input_data),
+        )
+
+    def preview_process(self, process_id: str) -> Dict[str, Any]:
+        """OCR + validação + monta payload Protheus; não envia; feedback com preview=true."""
+        pk = f"PROCESS#{process_id}"
+        items = self.repository.query_by_pk(pk)
+        if not items:
+            raise ValueError(f"Processo {process_id} não encontrado")
+        metadata = next((item for item in items if item["SK"] == "METADATA"), None)
+        if not metadata:
+            raise ValueError("Metadados do processo não encontrados")
+        all_files = [item for item in items if item["SK"].startswith("FILE#")]
+        if not all_files:
+            raise ValueError("Nenhum arquivo anexado ao processo")
+        if metadata.get("STATUS") == "PROCESSING":
+            raise ValueError("Processo já em processamento")
+
+        pedido_compra_item = next(
+            (item for item in items if item.get("SK") == "PEDIDO_COMPRA_METADATA"), None
+        )
+        process_type = _resolve_process_type(pedido_compra_item, process_id)
+        self.repository.update_item(
+            pk,
+            "METADATA",
+            {"PROCESS_TYPE": process_type, "EXECUTION_MODE": "preview", "STATUS": "PROCESSING"},
+        )
+        response = self._start_sfn_execution(process_id, process_type, mode="preview")
+        return {
+            "execution_arn": response["executionArn"],
+            "process_id": process_id,
+            "process_type": process_type,
+            "status": "PROCESSING",
+            "mode": "preview",
+        }
+
     def start_process(self, process_id: str) -> Dict[str, Any]:
         pk = f'PROCESS#{process_id}'
         items = self.repository.query_by_pk(pk)
@@ -658,68 +739,51 @@ class ProcessService:
         # At least one attachment is required (DANFE or any other file)
         if not all_files:
             raise ValueError("Nenhum arquivo anexado ao processo")
-        
-        # process_type: pedido requestBody — usoEConsumo → USOCONSUMO; isCommodities → BARTER;
-        # senão AGROQUIMICOS; sem PEDIDO_COMPRA_METADATA → DOCUMENTO_ENTRADA
-        process_type = 'AGROQUIMICOS'
-        
-        if pedido_compra_item:
-            try:
-                metadados_str = pedido_compra_item.get('METADADOS', '{}')
-                pedido_compra = json.loads(metadados_str) if isinstance(metadados_str, str) else metadados_str
-                
-                request_body = pedido_compra.get('requestBody') or {}
-                if not isinstance(request_body, dict):
-                    request_body = {}
 
-                uso_raw = _get_pedido_field(pedido_compra, request_body, "usoEConsumo")
-                if _truthy_pedido_flag(uso_raw):
-                    process_type = 'USOCONSUMO'
-                    logger.info(
-                        f"Processo {process_id}: usoEConsumo ativo, definindo process_type=USOCONSUMO"
-                    )
-                else:
-                    commodities_raw = _get_pedido_field(
-                        pedido_compra, request_body, "isCommodities"
-                    )
-                    if _truthy_pedido_flag(commodities_raw):
-                        process_type = 'BARTER'
-                        logger.info(
-                            f"Processo {process_id}: isCommodities ativo, definindo process_type=BARTER"
-                        )
-                    else:
-                        logger.info(
-                            f"Processo {process_id}: isCommodities={commodities_raw}, "
-                            "mantendo process_type=AGROQUIMICOS"
-                        )
-            except Exception as e:
-                logger.warning(
-                    f"Erro ao derivar process_type (usoEConsumo/isCommodities): {e}. "
-                    "Usando process_type=AGROQUIMICOS"
+        current_status = metadata.get("STATUS")
+
+        if current_status == "PREVIEW":
+            preview_val = metadata.get("PREVIEW_VALIDATION_STATUS", "PASSED")
+            if preview_val != "PASSED":
+                raise ValueError(
+                    "Prévia com validação falhada; não é possível enviar ao Protheus"
                 )
-        else:
-            process_type = 'DOCUMENTO_ENTRADA'
-            logger.info(
-                f"Processo {process_id}: sem PEDIDO_COMPRA_METADATA — process_type=DOCUMENTO_ENTRADA"
+            if not metadata.get("protheus_request_payload"):
+                raise ValueError(
+                    "Payload da prévia não encontrado; execute /process/preview novamente"
+                )
+            process_type = metadata.get("PROCESS_TYPE") or "AGROQUIMICOS"
+            response = self._start_sfn_execution(
+                process_id, process_type, mode="submit_only"
             )
-        
-        self.repository.update_item(pk, 'METADATA', {'PROCESS_TYPE': process_type})
-        
-        # Não precisa mais passar arquivos para o Step Functions - apenas metadados JSON
-        input_data = {
-            'process_id': process_id,
-            'process_type': process_type,
-            'files': []  # Não precisa mais de arquivos adicionais
+            self.repository.update_item(pk, "METADATA", {"STATUS": "PROCESSING"})
+            return {
+                "execution_arn": response["executionArn"],
+                "process_id": process_id,
+                "process_type": process_type,
+                "status": "PROCESSING",
+                "submit_only": True,
+            }
+
+        if current_status == "PREVIEW_VALIDATION_FAILED":
+            raise ValueError(
+                "Prévia reprovada na validação; corrija os dados e chame /process/preview"
+            )
+
+        if current_status == "PROCESSING":
+            raise ValueError("Processo já em processamento")
+
+        process_type = _resolve_process_type(pedido_compra_item, process_id)
+        self.repository.update_item(pk, "METADATA", {"PROCESS_TYPE": process_type})
+        response = self._start_sfn_execution(process_id, process_type)
+        self.repository.update_item(pk, "METADATA", {"STATUS": "PROCESSING"})
+
+        return {
+            "execution_arn": response["executionArn"],
+            "process_id": process_id,
+            "process_type": process_type,
+            "status": "PROCESSING",
         }
-        
-        response = self.sfn_client.start_execution(
-            stateMachineArn=self.state_machine_arn,
-            input=json.dumps(input_data)
-        )
-        
-        self.repository.update_item(pk, 'METADATA', {'STATUS': 'PROCESSING'})
-        
-        return {'execution_arn': response['executionArn'], 'process_id': process_id, 'process_type': process_type, 'status': 'PROCESSING'}
     
     def get_process(self, process_id: str) -> Dict[str, Any]:
         pk = f'PROCESS#{process_id}'

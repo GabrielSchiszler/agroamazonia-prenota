@@ -192,6 +192,9 @@ class ProcessStartResponse(BaseModel):
     execution_arn: str
     process_id: str
     status: str
+    process_type: Optional[str] = None
+    mode: Optional[str] = None
+    submit_only: Optional[bool] = None
     
     class Config:
         schema_extra = {
@@ -201,6 +204,36 @@ class ProcessStartResponse(BaseModel):
                 "status": "PROCESSING"
             }
         }
+
+
+class ProcessPreviewRequest(BaseModel):
+    process_id: str = Field(..., description="ID do processo para prévia (OCR sem envio ao Protheus)")
+
+    class Config:
+        schema_extra = {
+            "example": {
+                "process_id": "7d48cd96-c099-48dd-bbb6-d4fe8b2de318"
+            }
+        }
+
+
+class ProcessPreviewResponse(BaseModel):
+    execution_arn: str
+    process_id: str
+    status: str
+    process_type: Optional[str] = None
+    mode: str = "preview"
+
+    class Config:
+        schema_extra = {
+            "example": {
+                "execution_arn": "arn:aws:states:us-east-1:481665100875:execution:AgroAmazoniaStack-StateMachine:7d48cd96-c099-48dd-bbb6-d4fe8b2de318",
+                "process_id": "7d48cd96-c099-48dd-bbb6-d4fe8b2de318",
+                "status": "PROCESSING",
+                "mode": "preview"
+            }
+        }
+
 
 class ProcessResponse(BaseModel):
     process_id: str
@@ -365,3 +398,48 @@ class UpdateFileMetadataResponse(BaseModel):
                 },
             }
         }
+
+
+class ProcessFailureFeedbackRequest(BaseModel):
+    """Feedback de falha vindo de integração externa (ex.: ServiceNow ao chamar /start)."""
+
+    process_id: str = Field(..., description="Mesmo ID enviado pelo ServiceNow / criado no fluxo")
+    message: str = Field(..., description="Mensagem de erro legível")
+    error_code: Optional[str] = Field(
+        default=None,
+        description="Código opcional (ex.: HTTP_404, PROCESS_NOT_FOUND)",
+    )
+    source: Optional[str] = Field(
+        default="servicenow_integration",
+        description="Origem do feedback",
+    )
+    details: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description="Campos extras repassados ao ServiceNow em details",
+    )
+    process_type: Optional[str] = Field(
+        default=None,
+        description="Opcional: AGROQUIMICOS, BARTER, USOCONSUMO… (métricas por tipo)",
+    )
+
+    class Config:
+        schema_extra = {
+            "example": {
+                "process_id": "c68bd753fb550bd06243f9d38eefdc22",
+                "message": "Falha ao chamar a rota de destino: 404 Processo não encontrado",
+                "error_code": "HTTP_404",
+                "source": "servicenow_integration",
+                "details": {
+                    "url": "https://api-dev.agroamazonia.com/fast/process/start",
+                },
+            }
+        }
+
+
+class ProcessFailureFeedbackResponse(BaseModel):
+    process_id: str
+    feedback_sent: bool
+    skipped: bool = False
+    metrics_updated: bool = False
+    send_feedback_response: Optional[Dict[str, Any]] = None
+    update_metrics_response: Optional[Dict[str, Any]] = None

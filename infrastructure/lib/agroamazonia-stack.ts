@@ -453,7 +453,7 @@ export class AgroAmazoniaStack extends cdk.Stack {
       ...vpcConfig
     });
 
-    documentTable.grantReadData(sendFeedbackLambda);
+    documentTable.grantReadWriteData(sendFeedbackLambda);
     errorTopic.grantPublish(sendFeedbackLambda);
     sendFeedbackLambda.addToRolePolicy(new iam.PolicyStatement({
       actions: ['bedrock:InvokeModel'],
@@ -807,9 +807,40 @@ export class AgroAmazoniaStack extends cdk.Stack {
     const sendToProtheusTask = new tasks.LambdaInvoke(this, 'SendToProtheus', {
       lambdaFunction: sendToProtheusLambda,
       payload: sfn.TaskInput.fromObject({
-        'process_id.$': '$.process_id'
+        'process_id.$': '$.process_id',
+        'mode.$': '$.mode',
       }),
       resultPath: '$.protheus_result'
+    });
+
+    const sendToProtheusPreviewTask = new tasks.LambdaInvoke(this, 'SendToProtheusPreview', {
+      lambdaFunction: sendToProtheusLambda,
+      payload: sfn.TaskInput.fromObject({
+        'process_id.$': '$.process_id',
+        'mode': 'preview',
+      }),
+      resultPath: '$.protheus_result'
+    });
+
+    const sendPreviewFeedbackSuccessTask = new tasks.LambdaInvoke(this, 'SendPreviewFeedbackSuccess', {
+      lambdaFunction: sendFeedbackLambda,
+      payload: sfn.TaskInput.fromObject({
+        'process_id.$': '$.process_id',
+        'preview': true,
+        'validation_status': 'PASSED',
+      }),
+      resultPath: sfn.JsonPath.DISCARD,
+    });
+
+    const sendPreviewFeedbackValidationFailureTask = new tasks.LambdaInvoke(this, 'SendPreviewFeedbackValidationFailure', {
+      lambdaFunction: sendFeedbackLambda,
+      payload: sfn.TaskInput.fromObject({
+        'process_id.$': '$.process_id',
+        'preview': true,
+        'validation_status': 'FAILED',
+        'failed_rules.$': '$.validation_result.Payload.failed_rules',
+      }),
+      resultPath: sfn.JsonPath.DISCARD,
     });
 
     // Preparar dados para UpdateMetrics quando há sucesso (protheus_result)
@@ -962,14 +993,22 @@ export class AgroAmazoniaStack extends cdk.Stack {
     });
 
     const successState = new sfn.Succeed(this, 'ProcessSuccess');
+    const previewSuccessState = new sfn.Succeed(this, 'PreviewSuccess');
     const failureState = new sfn.Fail(this, 'ProcessFailed', {
       error: 'ProcessingFailed',
       cause: 'O processo falhou durante a execução. Verifique os logs para mais detalhes.'
     });
 
-    // Choice após validação
+    const previewValidationFailed = sfn.Condition.and(
+      sfn.Condition.stringEquals('$.validation_result.Payload.validation_status', 'FAILED'),
+      sfn.Condition.booleanEquals('$.validation_result.Payload.is_preview_mode', true),
+    );
+
+    // Choice após validação (prévia vs fluxo completo)
     const validationChoice = new sfn.Choice(this, 'HasValidationFailures?')
+      .when(previewValidationFailed, sendPreviewFeedbackValidationFailureTask)
       .when(sfn.Condition.stringEquals('$.validation_result.Payload.validation_status', 'FAILED'), reportFailureTask)
+      .when(sfn.Condition.booleanEquals('$.validation_result.Payload.is_preview_mode', true), sendToProtheusPreviewTask)
       .otherwise(sendToProtheusTask);
 
     // =============================================
@@ -980,6 +1019,10 @@ export class AgroAmazoniaStack extends cdk.Stack {
     prepareMetricsDataSuccess.next(updateMetricsTaskSuccess);
     updateMetricsTaskSuccess.next(notifySuccessTask);
     notifySuccessTask.next(successState);
+
+    sendToProtheusPreviewTask.next(sendPreviewFeedbackSuccessTask);
+    sendPreviewFeedbackSuccessTask.next(previewSuccessState);
+    sendPreviewFeedbackValidationFailureTask.next(previewSuccessState);
     
     // =============================================
     // FLUXO DE FALHA DE VALIDAÇÃO: Report → Métricas → Feedback (envia API + SNS) → Fail
@@ -1013,6 +1056,9 @@ export class AgroAmazoniaStack extends cdk.Stack {
     bedrockExtractFieldsTask.addCatch(updateStatusBeforeErrorTask, { resultPath: '$.error' });
     validateTask.addCatch(updateStatusBeforeErrorTask, { resultPath: '$.error' });
     sendToProtheusTask.addCatch(updateStatusBeforeErrorTask, { resultPath: '$.error' });
+    sendToProtheusPreviewTask.addCatch(updateStatusBeforeErrorTask, { resultPath: '$.error' });
+    sendPreviewFeedbackSuccessTask.addCatch(previewSuccessState, { resultPath: '$.preview_callback_error' });
+    sendPreviewFeedbackValidationFailureTask.addCatch(previewSuccessState, { resultPath: '$.preview_callback_error' });
     reportFailureTask.addCatch(updateStatusBeforeErrorTask, { resultPath: '$.error' });
     // Se notifySuccessTask falhar, não deve falhar o processo inteiro (é apenas notificação)
     // Então ele vai direto para successState em caso de erro
@@ -1021,6 +1067,14 @@ export class AgroAmazoniaStack extends cdk.Stack {
     sendFeedbackValidationFailureTask.addCatch(validationFailureState, { resultPath: '$.feedback_error' });
     // Se sendFeedbackLambdaFailureTask falhar, ainda assim deve terminar como falha
     sendFeedbackLambdaFailureTask.addCatch(failureState, { resultPath: '$.feedback_error' });
+
+    const workflowEntryChoice = new sfn.Choice(this, 'WorkflowEntry?')
+      .when(sfn.Condition.stringEquals('$.mode', 'submit_only'), sendToProtheusTask)
+      .otherwise(
+        notifyTask
+          .next(listAttachmentsTask)
+          .next(attachmentsMap)
+      );
 
     attachmentsMap
       .next(afterAttachmentsPass)
@@ -1031,11 +1085,7 @@ export class AgroAmazoniaStack extends cdk.Stack {
       .next(validateTask)
       .next(validationChoice);
 
-    const definition = notifyTask
-      .next(listAttachmentsTask)
-      .next(attachmentsMap);
-
-
+    const definition = workflowEntryChoice;
 
     const stateMachine = new sfn.StateMachine(this, 'DocumentProcessorStateMachine', {
       stateMachineName: name('state-machine', 'document-processor-workflow'),
@@ -1076,7 +1126,10 @@ export class AgroAmazoniaStack extends cdk.Stack {
       environment: {
         TABLE_NAME: documentTable.tableName,
         STATE_MACHINE_ARN: stateMachine.stateMachineArn,
-        BUCKET_NAME: rawDocumentsBucket.bucketName
+        BUCKET_NAME: rawDocumentsBucket.bucketName,
+        SEND_FEEDBACK_FUNCTION_NAME: sendFeedbackLambda.functionName,
+        UPDATE_METRICS_FUNCTION_NAME: updateMetricsLambda.functionName,
+        ENVIRONMENT: this.envName,
       },
       timeout: cdk.Duration.seconds(30),
       memorySize: 512,
@@ -1090,6 +1143,8 @@ export class AgroAmazoniaStack extends cdk.Stack {
     // Por enquanto, mantemos grantReadWrite mas adicionamos restrições na bucket policy
     rawDocumentsBucket.grantReadWrite(apiLambda);
     stateMachine.grantStartExecution(apiLambda);
+    sendFeedbackLambda.grantInvoke(apiLambda);
+    updateMetricsLambda.grantInvoke(apiLambda);
     
     // Permissão para acessar Secrets Manager (para endpoint de autenticação)
     apiLambda.addToRolePolicy(new iam.PolicyStatement({

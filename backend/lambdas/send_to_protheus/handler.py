@@ -17,6 +17,7 @@ try:
     from utils.ritm_metadata import get_ritm_from_request_body
     from utils.primary_xml import pick_best_parsed_xml_item
     from utils.nfse_detection import detect_nfse_from_sources, NFSE_SERIE_PROTHEUS
+    from utils.sementes_xml import collect_sementes_from_items
 except ImportError:
     # Fallback: tentar importar do diretório pai
     sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
@@ -25,6 +26,7 @@ except ImportError:
     from utils.ritm_metadata import get_ritm_from_request_body
     from utils.primary_xml import pick_best_parsed_xml_item
     from utils.nfse_detection import detect_nfse_from_sources, NFSE_SERIE_PROTHEUS
+    from utils.sementes_xml import collect_sementes_from_items
 
 # Usar região da variável de ambiente para serviços locais (DynamoDB, Secrets Manager)
 aws_region = os.environ.get('AWS_REGION') or os.environ.get('AWS_DEFAULT_REGION')
@@ -1429,6 +1431,147 @@ def _apply_nfse_serie_and_numero(
     return serie, numero_documento
 
 
+def _parse_metadata_json(raw):
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            return None
+    return raw if isinstance(raw, dict) else None
+
+
+def _resolve_tenant_id_from_items(items: dict, metadata: dict) -> str | None:
+    preview_headers = _parse_metadata_json(metadata.get("preview_protheus_headers"))
+    if isinstance(preview_headers, dict) and preview_headers.get("tenantId"):
+        return str(preview_headers["tenantId"])
+    pedido = items.get("PEDIDO_COMPRA_METADATA") or {}
+    meta_raw = pedido.get("METADADOS")
+    if meta_raw:
+        pedido_json = _parse_metadata_json(meta_raw) if isinstance(meta_raw, str) else meta_raw
+        if isinstance(pedido_json, dict):
+            header = pedido_json.get("header") or {}
+            tid = header.get("tenantId") or header.get("tenant_id")
+            if tid:
+                return str(tid)
+    return metadata.get("TENANT_ID") or metadata.get("tenantId") or metadata.get("tenant_id")
+
+
+def _finish_preview_without_protheus(process_id, payload, tenant_id, metadata):
+    """Salva payload e headers; não chama Protheus."""
+    headers_preview = {
+        "Content-Type": "application/json",
+    }
+    if tenant_id:
+        headers_preview["tenantId"] = str(tenant_id)
+    payload_str_db = json.dumps(payload, default=str)
+    table.update_item(
+        Key={"PK": f"PROCESS#{process_id}", "SK": "METADATA"},
+        UpdateExpression=(
+            "SET protheus_request_payload = :payload, preview_protheus_headers = :hdr, "
+            "#st = :st, PREVIEW_VALIDATION_STATUS = :pvs, updated_at = :ts "
+            "REMOVE EXECUTION_MODE"
+        ),
+        ExpressionAttributeNames={"#st": "STATUS"},
+        ExpressionAttributeValues={
+            ":payload": payload_str_db,
+            ":hdr": json.dumps(headers_preview, default=str),
+            ":st": "PREVIEW",
+            ":pvs": "PASSED",
+            ":ts": datetime.utcnow().isoformat(),
+        },
+    )
+    print(f"[PREVIEW] Payload salvo; STATUS=PREVIEW (sem envio ao Protheus)")
+    return {
+        "statusCode": 200,
+        "process_id": process_id,
+        "status": "PREVIEW",
+        "preview": True,
+        "protheus_request_payload": payload,
+    }
+
+
+def _submit_saved_payload_only(process_id, metadata, items):
+    """Envio ao Protheus usando payload gravado na prévia (após aprovação)."""
+    payload = _parse_metadata_json(metadata.get("protheus_request_payload"))
+    if not payload:
+        raise ValueError(
+            "protheus_request_payload ausente — execute /process/preview antes do /start"
+        )
+    tenant_id = _resolve_tenant_id_from_items(items, metadata)
+    protheus_secret_id = _env("PROTHEUS_SECRET_ID")
+    protheus_endpoint = _env("PROTHEUS_API_URL")
+    protheus_timeout = int(os.environ.get("PROTHEUS_TIMEOUT", "100"))
+
+    secret = _get_secret(protheus_secret_id)
+    username = secret.get("username") or secret.get("user")
+    password = secret.get("password") or secret.get("pass")
+    if not username or not password:
+        raise ValueError("Secret must contain username/password (or user/pass)")
+
+    basic_auth = base64.b64encode(f"{username}:{password}".encode("utf-8")).decode("ascii")
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Basic {basic_auth}",
+        "Accept": "application/json",
+    }
+    if tenant_id:
+        headers["tenantId"] = str(tenant_id)
+
+    print(f"[SUBMIT_ONLY] POST Protheus para processo {process_id}")
+    resp = requests.post(
+        protheus_endpoint,
+        json=payload,
+        headers=headers,
+        timeout=protheus_timeout,
+    )
+    response_status_code = resp.status_code
+    response_headers = dict(resp.headers)
+    try:
+        protheus_response = resp.json()
+    except Exception:
+        protheus_response = {"raw_response": resp.text}
+
+    if response_status_code >= 400:
+        error_message = f"HTTP {response_status_code} — envio pós-prévia rejeitado pelo Protheus"
+        error_details = {
+            "status_code": response_status_code,
+            "response_body": protheus_response,
+            "request_payload": payload,
+            "request_headers": {k: v for k, v in headers.items() if k != "Authorization"},
+            "protheus_url": protheus_endpoint,
+            "response_headers": response_headers,
+        }
+        err = Exception(error_message)
+        err.error_details = error_details
+        raise err
+
+    id_unico = protheus_response.get("idUnico") if isinstance(protheus_response, dict) else None
+    update_expr = "SET #status = :status, protheus_response = :response, updated_at = :timestamp"
+    expr_values = {
+        ":status": "COMPLETED",
+        ":response": json.dumps(protheus_response),
+        ":timestamp": datetime.utcnow().isoformat(),
+    }
+    if id_unico:
+        update_expr += ", id_unico = :id_unico"
+        expr_values[":id_unico"] = id_unico
+    table.update_item(
+        Key={"PK": f"PROCESS#{process_id}", "SK": "METADATA"},
+        UpdateExpression=update_expr,
+        ExpressionAttributeNames={"#status": "STATUS"},
+        ExpressionAttributeValues=expr_values,
+    )
+    return {
+        "statusCode": 200,
+        "process_id": process_id,
+        "status": "COMPLETED",
+        "protheus_response": protheus_response,
+        "submit_only": True,
+    }
+
+
 def lambda_handler(event, context):
     print("="*80)
     print("SEND TO PROTHEUS - INICIO")
@@ -1450,6 +1593,10 @@ def lambda_handler(event, context):
     
     items = {item['SK']: item for item in response['Items']}
     metadata = items.get('METADATA', {})
+
+    if event.get("mode") == "submit_only" or event.get("submit_only"):
+        print("[SUBMIT_ONLY] Modo envio pós-aprovação (payload salvo na prévia)")
+        return _submit_saved_payload_only(process_id, metadata, items)
     
     print(f"\n[3] Metadata encontrado: {bool(metadata)}")
     if metadata:
@@ -2653,6 +2800,21 @@ def lambda_handler(event, context):
             print(f"[8.6] WARNING: valor_desconto inválido para impostos: {v_desc_raw!r} ({e})")
     else:
         print(f"[8.6] valor_desconto (ICMSTot/vDesc) ausente ou vazio — campo impostos não incluído")
+
+    if process_type == "SEMENTES":
+        sementes_payload = collect_sementes_from_items(items.values())
+        if sementes_payload:
+            payload["sementes"] = sementes_payload
+            print(f"[8.7] {len(sementes_payload)} termo(s) de conformidade incluído(s) em payload.sementes")
+        else:
+            print("[8.7] AVISO: process_type=SEMENTES mas nenhum termoConformidade encontrado nos PARSED_XML")
+
+    preview_mode = (
+        event.get("mode") == "preview"
+        or str(metadata.get("EXECUTION_MODE") or "").lower() == "preview"
+    )
+    if preview_mode:
+        return _finish_preview_without_protheus(process_id, payload, tenant_id, metadata)
 
     # Enviar para Protheus via HTTP direto (autenticação Basic)
     protheus_secret_id = _env('PROTHEUS_SECRET_ID')

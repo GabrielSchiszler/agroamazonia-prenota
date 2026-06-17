@@ -55,6 +55,9 @@ def handler(event, context):
     
     # Buscar METADATA (fonte única)
     metadata_item = next((item for item in items if item['SK'] == 'METADATA'), None)
+    is_preview_mode = False
+    if metadata_item:
+        is_preview_mode = str(metadata_item.get('EXECUTION_MODE') or '').lower() == 'preview'
     
     # Buscar process_type do METADATA (fonte única)
     if metadata_item:
@@ -163,7 +166,8 @@ def handler(event, context):
         logger.warning("DANFE XML not found, skipping validation")
         return {
             'process_id': process_id,
-            'validation_status': 'SKIPPED'
+            'validation_status': 'SKIPPED',
+            'is_preview_mode': is_preview_mode,
         }
     
     # Buscar regras configuradas para o process_type
@@ -438,7 +442,8 @@ def handler(event, context):
     return {
         'process_id': process_id,
         'validation_status': validation_status,
-        'failed_rules': failed_rules  # Passar apenas as regras que falharam
+        'failed_rules': failed_rules,
+        'is_preview_mode': is_preview_mode,
     }
 
 def apply_corrections(process_id, corrections):

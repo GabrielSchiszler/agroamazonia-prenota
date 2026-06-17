@@ -5,11 +5,14 @@ from src.models.api import (
     XmlPresignedUrlRequest, DocsPresignedUrlRequest, DocsPresignedUrlResponse,
     DynamicPresignedUrlRequest,
     ProcessStartRequest, ProcessStartResponse,
+    ProcessPreviewRequest, ProcessPreviewResponse,
     ProcessResponse, UpdateFileMetadataRequest, UpdateFileMetadataResponse,
     PedidoCompraMetadataRequest, PedidoCompraMetadataResponse,
     BatchPresignedUrlRequest, BatchPresignedUrlResponse,
+    ProcessFailureFeedbackRequest, ProcessFailureFeedbackResponse,
 )
 from src.services.process_service import ProcessService
+from src.services.feedback_service import FeedbackService
 from src.utils.presigned_logging import (
     presigned_batch_response_for_log,
     presigned_put_response_for_log,
@@ -18,6 +21,7 @@ from src.utils.presigned_logging import (
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/process", tags=["Process"])
 service = ProcessService()
+feedback_service = FeedbackService()
 
 @router.post("/presigned-url/xml", summary="Upload DANFE XML")
 async def get_xml_presigned_url(request: XmlPresignedUrlRequest):
@@ -206,6 +210,20 @@ async def link_pedido_compra_metadata(request: PedidoCompraMetadataRequest):
         logger.info("=" * 80)
         raise HTTPException(status_code=500, detail=f"Erro interno ao vincular metadados: {str(e)}")
 
+@router.post("/preview", response_model=ProcessPreviewResponse, summary="Prévia (OCR sem Protheus)")
+async def preview_process(request: ProcessPreviewRequest):
+    """Processa OCR/validação e envia payload Protheus ao ServiceNow para aprovação."""
+    logger.info("[preview_process] process_id=%s", request.process_id)
+    try:
+        result = service.preview_process(request.process_id)
+        return ProcessPreviewResponse(**result)
+    except ValueError as e:
+        status = 404 if "não encontrado" in str(e) or "Metadados" in str(e) else 400
+        raise HTTPException(status_code=status, detail=str(e))
+    except Exception as e:
+        logger.exception("[preview_process] erro inesperado")
+        raise HTTPException(status_code=500, detail=str(e))
+
 @router.post("/start", response_model=ProcessStartResponse, summary="Iniciar Processamento")
 async def start_process(request: ProcessStartRequest):
     """Inicia processamento via Step Functions"""
@@ -234,6 +252,32 @@ async def start_process(request: ProcessStartRequest):
         logger.error(f"[start_process] Tipo do erro: {type(e).__name__}")
         logger.exception("[start_process] Traceback completo:")
         logger.info("=" * 80)
+        raise HTTPException(status_code=500, detail=str(e))
+
+@router.post(
+    "/feedback/failure",
+    response_model=ProcessFailureFeedbackResponse,
+    summary="Feedback de falha (integração → ServiceNow)",
+)
+async def post_failure_feedback(request: ProcessFailureFeedbackRequest):
+    """
+    Recebe falha reportada por integração externa e repassa ao ServiceNow
+    (lambda send-feedback), usando o mesmo process_id do fluxo OCR.
+    """
+    try:
+        result = feedback_service.send_failure_feedback(
+            request.process_id,
+            message=request.message,
+            error_code=request.error_code,
+            source=request.source,
+            details=request.details,
+            process_type=request.process_type,
+        )
+        return ProcessFailureFeedbackResponse(**result)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.exception("[post_failure_feedback] Erro ao enviar feedback")
         raise HTTPException(status_code=500, detail=str(e))
 
 @router.get("/{process_id}", response_model=ProcessResponse, summary="Buscar Processo", include_in_schema=False)

@@ -4,6 +4,11 @@ import boto3
 import logging
 import xml.etree.ElementTree as ET
 
+from utils.sementes_xml import (
+    extract_sementes_from_nfe_root,
+    parse_termo_conformidade_xml,
+)
+
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
@@ -71,6 +76,17 @@ def _select_nfe_xml(items, bucket):
     return fallback_item, fallback_bytes
 
 
+def _parse_xml_attachment(content: str) -> dict:
+    """NF-e, termo de conformidade (sementes) ou resumo genérico."""
+    try:
+        return parse_nfe_xml(content)
+    except Exception:
+        try:
+            return parse_termo_conformidade_xml(content)
+        except Exception:
+            return parse_generic_xml_summary(content)
+
+
 def parse_generic_xml_summary(xml_content: str) -> dict:
     """XML não-NF-e: resumo leve em JSON para merge / Protheus."""
     root = ET.fromstring(xml_content)
@@ -107,10 +123,7 @@ def handle_single_xml_attachment(event, pk, process_id, bucket):
     raw = resp["Body"].read()
     content = raw.decode("utf-8", errors="replace")
     try:
-        try:
-            data = parse_nfe_xml(content)
-        except Exception:
-            data = parse_generic_xml_summary(content)
+        data = _parse_xml_attachment(content)
     except Exception as e:
         logger.error("parse_xml single failed %s: %s", file_name, e)
         raise
@@ -199,10 +212,7 @@ def handler(event, context):
                 logger.warning("Falha ao ler XML secundário %s: %s", ck, e)
                 continue
             try:
-                try:
-                    sec_data = parse_nfe_xml(content)
-                except Exception:
-                    sec_data = parse_generic_xml_summary(content)
+                sec_data = _parse_xml_attachment(content)
             except Exception as e:
                 logger.warning("XML secundário inválido: %s — %s", cand['FILE_NAME'], e)
                 continue
@@ -384,8 +394,8 @@ def parse_nfe_xml(xml_content):
     
     # Fatura
     fat = cobr.find('nfe:fat', ns) if cobr else None
-    
-    return {
+
+    result = {
         'chave_acesso': inf_nfe.get('Id', '').replace('NFe', '') if inf_nfe else None,
         'numero_nota': get_text(ide, 'nfe:nNF', ns),
         'serie': get_text(ide, 'nfe:serie', ns),
@@ -536,6 +546,10 @@ def parse_nfe_xml(xml_content):
             } if vol else None
         } if transp else None
     }
+    sementes_list = extract_sementes_from_nfe_root(root, ns)
+    if sementes_list:
+        result["sementes"] = sementes_list
+    return result
 
 def get_text(element, tag, ns):
     """Extrai texto de elemento XML"""
